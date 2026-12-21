@@ -31,6 +31,8 @@ Everything needed to build and keep working on this project. Update this file wh
 - **Default ini** (`DEFAULT_INI` in `shim.c`, the user's own settings, 2026-12-20): `Windowed=0`, `KeepAspect=0`, `Monitor=2`, `Scanlines=1`, `ScanlineStrength=50`; pad `Button1=X`, `Button2=RB`, `Button3=Y`, `Button4=A`, `Coin=LT`, `Service=RS`, `Test=LS`; `[Joystick] Enabled=0`. Everything else as in GigaWing. The ini is only written when it does not exist, so an old ini keeps its own values.
 - **Fullscreen:** `Windowed=0` + `KeepAspect=0` + `Rotation=0` is the original exclusive fullscreen (the monitor stretches 640x480). `KeepAspect=1` or any rotation uses a borderless window over the monitor and the software path below.
 
+- **`Exclusive` (2026-12-21, like Homura):** `[Video] Exclusive=1` with `Windowed=0` forces exclusive fullscreen (`g_rot` and `g_keep` are cleared). An ini without the key behaves as before (`KeepAspect=0` without rotation is also exclusive). `ChangeDisplaySettingsA`, which the game calls itself, is blocked in windowed and borderless modes. Built, not yet tested.
+
 ### Rotation / KeepAspect: software path (2026-12-20)
 
 - **What was wrong:** the GigaWing port gave the game an off-screen render-target texture (hooked `GetBackBuffer`, own depth surface) and drew it turned onto the real back buffer. In this game, as in Homura, the 3D polygons came out wrong with that.
@@ -40,6 +42,10 @@ Everything needed to build and keep working on this project. Update this file wh
 - **Frame limiter:** `frame_limit()` paces every `Present` to `[Video] FrameRate` (default 60, 0 = no limit), in all modes. The game does one frame per Present, so it runs at arcade speed only on a 60 Hz screen: the user's monitor 2 is 240 Hz and the game ran 4x too fast in exclusive fullscreen (2026-12-20). Measured after the fix on monitor 2, exclusive fullscreen: `[Debug] Log=1` logs `fps:` every 5 s and reads 60.0. Windowed D3D8 has no vsync and the software path skips `Present`, which is the other reason for the limiter. An ini written before this change has no such key and uses the default.
 - **Scanlines:** in the software path they are done in the blit (every `ScanlineSpacing`-th row or column, the last `ScanlineThickness` dark, strength as a fraction of the picture's brightness). Without rotation or KeepAspect they are still drawn by the GPU strip overlay in `hPresent`.
 - **Not checked:** the CPU cost of the blit at 1920x1080 or 3440x1440, black bars being repainted after the window loses focus (they are redrawn every 30 frames), and `KeepAspect=1` fullscreen in the real game.
+
+### Test menu RESET restarts the game (2026-12-21)
+
+The game posts `WM_CLOSE` to its own window with `PostMessageA` (two call sites, `0x425DE9` and `0x460993`) and then exits. As in Homura, the shim hooks `PostMessageA` and `ExitProcess`: after such a close it starts `game.exe` again. Esc (`PostQuitMessage` in the window procedure) and the window's close button still quit. Which of the two call sites is the test menu's is not identified, so another game-initiated close would also restart. Built, waiting for the user's test. This replaces the "test-menu EXIT patch" listed above as not ported.
 
 ## Rules
 

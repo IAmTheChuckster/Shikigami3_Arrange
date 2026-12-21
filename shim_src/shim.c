@@ -31,6 +31,7 @@ static char g_logpath[MAX_PATH];   /* s3_shim.log */
 static int  g_logjvs;
 static int  g_crashlog;            /* [Debug] CrashLog: log crashes (and write s3_crash.dmp) */
 static int  g_windowed;
+static int  g_exclusive;          /* [Video] Exclusive: with Windowed=0, real exclusive fullscreen whatever KeepAspect and Rotation say */
 static int  g_winscale;
 static int  g_sync;               /* [Video] SyncFrames: wait for the GPU after each Present */
 static int  g_bufs = 1;           /* [Video] BackBuffers: most back buffers the game may use, 0 = leave its choice */
@@ -152,6 +153,10 @@ static const char DEFAULT_INI[] =
 "; over the monitor and the picture keeps its shape, with black bars at the sides or at the top and bottom.\r\n"
 "; 0 = the original exclusive fullscreen, where the monitor or the driver stretches the picture to fill the screen.\r\n"
 "KeepAspect=0\r\n"
+"\r\n"
+"; Exclusive is on/off (0 or 1) and only matters when Windowed=0. 1 = the game's own exclusive fullscreen: the display is\r\n"
+"; switched to 640x480, and KeepAspect and Rotation are ignored. 0 = KeepAspect and Rotation decide.\r\n"
+"Exclusive=1\r\n"
 "\r\n"
 "; window size multiplier for windowed mode\r\n"
 "WindowScale=1\r\n"
@@ -707,6 +712,40 @@ static BOOL WINAPI hCloseHandle(HANDLE h)
     return oCloseHandle(h);
 }
 
+/* The game calls ChangeDisplaySettingsA itself. In a window or borderless fullscreen the desktop keeps its mode. */
+static LONG WINAPI hChangeDisplaySettingsA(DEVMODEA *dm, DWORD fl)
+{
+    if (g_windowed || g_pipe) { logf_("ChangeDisplaySettingsA blocked\n"); return DISP_CHANGE_SUCCESSFUL; }
+    return ChangeDisplaySettingsA(dm, fl);
+}
+
+/* EXIT(RESET) in the test menu: the game posts WM_CLOSE to its own window and exits. On the real machine that reboots
+ * into the game again, so here it is started again on the way out. Esc and the window's close button do not go through
+ * the game's PostMessageA, so they still quit. */
+static BOOL (WINAPI *oPostMessageA)(HWND, UINT, WPARAM, LPARAM);
+static VOID (WINAPI *oExitProcess)(UINT);
+static volatile LONG g_restart;
+static BOOL WINAPI hPostMessageA(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_CLOSE) { g_restart = 1; logf_("game requested close: will restart\n"); }
+    return oPostMessageA(h, m, w, l);
+}
+static VOID WINAPI hExitProcess(UINT code)
+{
+    if (g_restart) {
+        STARTUPINFOA si; PROCESS_INFORMATION pi;
+        char exe[MAX_PATH];
+        memset(&si, 0, sizeof si); si.cb = sizeof si;
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        AllowSetForegroundWindow((DWORD)-1);
+        if (g_log) { fclose(g_log); g_log = NULL; }             /* the new copy writes the same log file */
+        if (CreateProcessA(exe, GetCommandLineA(), NULL, NULL, FALSE, 0, NULL, g_dir, &si, &pi)) {
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+    }
+    oExitProcess(code);
+}
+
 static BOOL WINAPI hSetupComm(HANDLE h, DWORD a, DWORD b) { (void)h; (void)a; (void)b; return TRUE; }
 static BOOL WINAPI hGetCommState(HANDLE h, LPDCB d)
 {
@@ -1162,6 +1201,7 @@ static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVT
     make_windowed(pp, pp->hDeviceWindow ? pp->hDeviceWindow : focus);
     HRESULT hr = oCreateDevice(d3d, AD(ad), type, focus, flags, pp, out);
     logf_("d3d: CreateDevice -> %08lX\n", (unsigned long)hr);
+    if (SUCCEEDED(hr)) { HWND w = pp->hDeviceWindow ? pp->hDeviceWindow : focus; if (w) SetForegroundWindow(w); }   /* a restarted game must get the keyboard */
     if (SUCCEEDED(hr) && *out && !oReset) {
         oReset = (Reset_t)(*out)->lpVtbl->Reset;
         patch_ptr((void **)&(*out)->lpVtbl->Reset, (void *)hReset);
@@ -1264,6 +1304,8 @@ static void install(void)
     if (g_bufs < 0) g_bufs = 0;
     if (g_rot != 90 && g_rot != 180 && g_rot != 270) g_rot = 0;
     g_keep     = ini_int("Video", "KeepAspect", 1) != 0;
+    g_exclusive = !g_windowed && ini_int("Video", "Exclusive", 0) != 0;
+    if (g_exclusive) { g_rot = 0; g_keep = 0; }
     g_pipe     = g_rot || (!g_windowed && g_keep);
     g_scan     = ini_int("Video", "Scanlines", 0);
     g_scan_str = ini_int("Video", "ScanlineStrength", 40);
@@ -1282,7 +1324,7 @@ static void install(void)
     load_input_config();
     /* joystick scan is deferred to the first input poll: WinMM joy* calls are not safe under the loader lock in DllMain */
     g_joyid[0] = g_joyid[1] = (UINT)-1; g_joyscan = GetTickCount() - 10000;
-    logf_("s3_shim: dir %s, save %s, windowed %d\n", g_dir, g_savedir, g_windowed);
+    logf_("s3_shim: dir %s, save %s, windowed %d, exclusive %d\n", g_dir, g_savedir, g_windowed, g_exclusive);
 
     HOOK("KERNEL32.dll", CreateFileA);
     HOOK("KERNEL32.dll", WriteFile);
@@ -1299,6 +1341,9 @@ static void install(void)
     HOOKN("KERNEL32.dll", EscapeCommFunction);
     HOOKN("KERNEL32.dll", GetCommModemStatus);
     HOOKN("KERNEL32.dll", ClearCommError);
+    HOOKN("USER32.dll", ChangeDisplaySettingsA);
+    HOOK("USER32.dll", PostMessageA);
+    HOOK("KERNEL32.dll", ExitProcess);
 }
 
 /* ================================================================== */

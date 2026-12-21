@@ -33,6 +33,8 @@ The shim is a `d3d8.dll` and not a `dinput8.dll`, because this game does not imp
 - **Saves:** the game's `d:\SHI3.dat`, `d:\s3stg.dat` and `d:\s3rnk.dat` files are kept in a `save` folder next to `game.exe`.
 - **Display:** windowed mode (`Windowed`, `WindowScale`), a choice of monitor (`Monitor`), and a fix so Windows 10 and 11 no longer hide the 16-bit mode the game may ask for.
 - **Fullscreen:** with `Windowed=0` and `KeepAspect=1` the game fills the monitor as a borderless window and keeps its aspect ratio, with black bars. `KeepAspect=0` is the original exclusive fullscreen, which stretches the picture.
+- **Exclusive fullscreen:** with `Windowed=0`, `Exclusive=1` uses the game's own exclusive fullscreen (the display switches to 640x480); `KeepAspect` and `Rotation` are ignored.
+- **Frame limit:** `FrameRate=60` holds the game at arcade speed on high refresh rate monitors.
 - **Rotation:** `Rotation=90` stands a sideways picture upright on a normal landscape screen; `270` and `180` are the other turns.
 - **Scanlines:** `Scanlines=1`, with `ScanlineStrength`, `ScanlineSpacing`, `ScanlineThickness` and `ScanlineDirection`.
 - **Input lag:** `BackBuffers` and `SyncFrames` (both on by default) limit how far the video path can queue frames; set `SyncFrames=0` if it stutters.
