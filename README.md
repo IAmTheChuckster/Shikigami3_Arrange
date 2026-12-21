@@ -63,7 +63,7 @@ The output is `release/d3d8.dll`. Notes for developers are in `dev_notes/dev_not
 - [Claude](https://claude.ai) (Anthropic) — reverse engineering and shim code
 - The shim is adapted from the GigaWing Generations Arrange shim by the same author.
 
-##AI Usage
+## AI Usage
 Get a tissue
 
 ## Disclaimer
