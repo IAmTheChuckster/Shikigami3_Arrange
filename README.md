@@ -1,4 +1,4 @@
-# Castle of Shikigami 3 Arrange
+# Castle of Shikigami 3 AC
 **TeknoParrot are a bunch of scammers so don't support them!**<br>
 A small `d3d8.dll` that lets **Castle of Shikigami 3** (Shikigami no Shiro III, the Taito Type X version) run on a normal Windows PC with a gamepad or keyboard. No TeknoParrot and no JVS hardware are needed.<br>
 This repository holds only source and notes. **No game data is included**; you use your own legally owned copy.
