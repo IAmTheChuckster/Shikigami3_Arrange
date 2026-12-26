@@ -31,13 +31,18 @@ static char g_logpath[MAX_PATH];   /* s3_shim.log */
 static int  g_logjvs;
 static int  g_crashlog;            /* [Debug] CrashLog: log crashes (and write s3_crash.dmp) */
 static int  g_windowed;
-static int  g_exclusive;          /* [Video] Exclusive: with Windowed=0, real exclusive fullscreen whatever KeepAspect and Rotation say */
+static volatile unsigned g_menu_in;   /* both players' inputs as last polled by the game, for the mode select */
+static int g_insel, g_home = -1, g_partner = -1;   /* on character select; player 1's character; the partner */
+static int g_pick;   /* 0 = player 1 character, 1 = form, 2 = player 2 joining, 3 = second pick, 4 = drop player 2 */
+static void dc_filter(unsigned *p0, unsigned *p1);   /* Dramatic Change: second pick on character select */
+static int  g_smooth;             /* [Video] Smoothing: bilinear (1) or hard pixels (0) in the software blit */
+static int  g_exclusive;          /* [Video] Exclusive: with Windowed=0, real exclusive fullscreen whatever KeepAspect says (TateMode=0 overrides it) */
 static int  g_winscale;
 static int  g_sync;               /* [Video] SyncFrames: wait for the GPU after each Present */
 static int  g_bufs = 1;           /* [Video] BackBuffers: most back buffers the game may use, 0 = leave its choice */
-static int  g_rot;                /* [Video] Rotation: 0 = off, 90, 180 or 270 */
+static int  g_rot;                /* from [Video] TateMode: 90 when it is 0, else 0 */
 static int  g_keep = 1;           /* [Video] KeepAspect: with Windowed=0, a borderless window over the monitor and a picture that keeps its shape */
-static int  g_pipe;               /* Present is replaced by a software blit that turns and/or fits the frame: Rotation, or fullscreen with KeepAspect */
+static int  g_pipe;               /* Present is replaced by a software blit that turns and/or fits the frame: rotation (TateMode=0), or fullscreen with KeepAspect */
 static int  g_scan, g_scan_str = 40, g_scan_gap = 2, g_scan_thick = 1, g_scan_vert;   /* [Video] scanline overlay */
 static UINT g_adapter;            /* D3D8 adapter (monitor) to use, 0 = primary */
 static CRITICAL_SECTION g_logcs;
@@ -155,7 +160,7 @@ static const char DEFAULT_INI[] =
 "KeepAspect=0\r\n"
 "\r\n"
 "; Exclusive is on/off (0 or 1) and only matters when Windowed=0. 1 = the game's own exclusive fullscreen: the display is\r\n"
-"; switched to 640x480, and KeepAspect and Rotation are ignored. 0 = KeepAspect and Rotation decide.\r\n"
+"; switched to 640x480, and KeepAspect is ignored. It has no effect with TateMode=0, which needs a borderless window. 0 = KeepAspect decides.\r\n"
 "Exclusive=1\r\n"
 "\r\n"
 "; window size multiplier for windowed mode\r\n"
@@ -177,11 +182,14 @@ static const char DEFAULT_INI[] =
 "; far too fast. The shim holds it to this many frames a second. The arcade runs at 60.\r\n"
 "FrameRate=60\r\n"
 "\r\n"
-"; Rotation: 0 = off, 90 = turn the picture a quarter turn counter-clockwise (the game draws its\r\n"
-"; vertical picture on its side, so 90 stands it upright on a normal landscape screen), 270 = the\r\n"
-"; other way, 180 = upside down. The window follows the turned picture. With Windowed=0 and\r\n"
-"; rotation on you get a borderless window covering the monitor, the picture centred in it.\r\n"
-"Rotation=0\r\n"
+"; TateMode is on/off (0 or 1): 1 (default) = the picture is left as the game draws it, on its side, for a monitor that is\r\n"
+"; physically turned (tate). 0 = the shim turns it 90 degrees so it stands upright on a normal landscape screen. With\r\n"
+"; Windowed=0 and TateMode=0 you get a borderless window covering the monitor, the picture centred in it.\r\n"
+"TateMode=1\r\n"
+"\r\n"
+"; Smoothing is on/off (0 or 1): 0 (default) = hard pixels, 1 = the picture is filtered when the shim enlarges it. It only\r\n"
+"; applies where the shim draws the picture itself: TateMode=0, or Windowed=0 with KeepAspect=1.\r\n"
+"Smoothing=0\r\n"
 "\r\n"
 "; scanlines on/off (0 or 1): dark lines drawn over the picture just before it is shown\r\n"
 "Scanlines=1\r\n"
@@ -205,6 +213,7 @@ static const char DEFAULT_INI[] =
 "Button2=RB\r\n"
 "Button3=Y\r\n"
 "Button4=A\r\n"
+"Button5=LB\r\n"
 "Start=START\r\n"
 "Coin=LT\r\n"
 "Service=RS\r\n"
@@ -221,16 +230,17 @@ static const char DEFAULT_INI[] =
 "Button2=2\r\n"
 "Button3=3\r\n"
 "Button4=4\r\n"
+"Button5=5\r\n"
 "Start=10\r\n"
 "Coin=9\r\n"
 "Service=0\r\n"
 "Test=0\r\n"
 "\r\n"
 "[Keyboard]\r\n"
-"; player 1, virtual-key codes in hex. Default: arrows, Z X C V = buttons 1-4, 1 = start, 5 = coin,\r\n"
+"; player 1, virtual-key codes in hex. Default: arrows, Z X C V B = buttons 1-5 (5 = character change), 1 = start, 5 = coin,\r\n"
 "; F1 = service, F2 = test menu\r\n"
 "Up=26\r\nDown=28\r\nLeft=25\r\nRight=27\r\n"
-"Button1=5A\r\nButton2=58\r\nButton3=43\r\nButton4=56\r\n"
+"Button1=5A\r\nButton2=58\r\nButton3=43\r\nButton4=56\r\nButton5=42\r\n"
 "Start=31\r\nCoin=35\r\n"
 "Service=70\r\nTest=71\r\n"
 "\r\n"
@@ -249,10 +259,10 @@ static const char DEFAULT_INI[] =
 /* ================================================================== */
 /* input                                                               */
 /* ================================================================== */
-enum { IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_B1, IN_B2, IN_B3, IN_B4,
+enum { IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_B1, IN_B2, IN_B3, IN_B4, IN_B5,
        IN_START, IN_COIN, IN_SERVICE, IN_TEST, IN_COUNT };
 static const char *IN_NAMES[IN_COUNT] = { "Up","Down","Left","Right","Button1","Button2",
-    "Button3","Button4","Start","Coin","Service","Test" };
+    "Button3","Button4","Button5","Start","Coin","Service","Test" };
 
 typedef struct { WORD wButtons; BYTE bLT, bRT; SHORT sLX, sLY, sRX, sRY; } XPAD;
 typedef struct { DWORD dwPacket; XPAD pad; } XSTATE;
@@ -464,6 +474,7 @@ static void player_bytes(unsigned m, BYTE *b0, BYTE *b1)
     if (m & (1u << IN_B2))      a |= 0x01;   /* push 2 */
     if (m & (1u << IN_B3))      b |= 0x80;   /* push 3 */
     if (m & (1u << IN_B4))      b |= 0x40;   /* push 4 */
+    if (m & (1u << IN_B5))      b |= 0x20;   /* push 5: character change in Dramatic Change Mode */
     *b0 = a; *b1 = b;
 }
 
@@ -495,6 +506,8 @@ static void jvs_request(BYTE node, const BYTE *d, int n)
 
     if (GetTickCount() - g_joyscan > 3000) { scan_joysticks(); g_joyscan = GetTickCount(); }
     unsigned p0 = read_player(0), p1 = read_player(1);
+    g_menu_in = p0 | p1;
+    dc_filter(&p0, &p1);
     poll_coins(p0, p1);
 
     while (i < n) {
@@ -928,7 +941,156 @@ static void make_windowed(D3DPRESENT_PARAMETERS *pp, HWND wnd)
 /* ---- scanlines -------------------------------------------------------------------------------------------------- */
 /* Thin dark alpha-blended strips drawn over a finished frame with the fixed-function pipeline. */
 typedef HRESULT (STDMETHODCALLTYPE *Present_t)(IDirect3DDevice8 *, const RECT *, const RECT *, HWND, const RGNDATA *);
+
+/* During Dramatic Change's second pick the cursor should read a pink 1P, not 2P. The select
+ * screen's sprite sheet (csel02new, 512x512) is repainted in place and put back afterwards,
+ * so a real two-player game is unaffected. 1P's blue becomes pink by rotating the channels. */
+typedef HRESULT (STDMETHODCALLTYPE *SetTexture_t)(IDirect3DDevice8 *, DWORD, IDirect3DBaseTexture8 *);
+static SetTexture_t oSetTexture;
+#define MARK_W 90
+#define MARK_H 29
+static IDirect3DTexture8 *g_sheet;          /* repainted sheet, referenced until restored */
+static DWORD g_sheet_2p[MARK_H][MARK_W];
+
+static void marker_restore(void) {
+    D3DLOCKED_RECT lr;
+    if (!g_sheet) return;
+    if (SUCCEEDED(IDirect3DTexture8_LockRect(g_sheet, 0, &lr, NULL, 0))) {
+        for (int y = 0; y < MARK_H; y++)
+            memcpy((BYTE *)lr.pBits + y * lr.Pitch + 239 * 4, g_sheet_2p[y], MARK_W * 4);
+        IDirect3DTexture8_UnlockRect(g_sheet, 0);
+    }
+    IDirect3DTexture8_Release(g_sheet);
+    g_sheet = NULL;
+}
+
+static void marker_repaint(IDirect3DBaseTexture8 *base) {
+    IDirect3DTexture8 *tex = (IDirect3DTexture8 *)base;
+    D3DSURFACE_DESC d;
+    D3DLOCKED_RECT lr;
+    if (IDirect3DBaseTexture8_GetType(base) != D3DRTYPE_TEXTURE) return;
+    if (FAILED(IDirect3DTexture8_GetLevelDesc(tex, 0, &d))) return;
+    if (d.Width != 512 || d.Height != 512 || d.Format != D3DFMT_A8R8G8B8) return;
+    if (FAILED(IDirect3DTexture8_LockRect(tex, 0, &lr, NULL, 0))) return;
+#define PX(x, y) (*(DWORD *)((BYTE *)lr.pBits + (y) * lr.Pitch + (x) * 4))
+    const DWORD one = PX(170, 11), two = PX(260, 11);
+    if ((one & 0xFF) > ((one >> 16) & 0xFF) + 60 && ((two >> 16) & 0xFF) > (two & 0xFF) + 40 && (one >> 24) > 200) {
+        for (int y = 0; y < MARK_H; y++)
+            for (int x = 0; x < MARK_W; x++) {
+                g_sheet_2p[y][x] = PX(239 + x, y);
+                const DWORD c = x >= 1 && x <= 86 ? PX(152 + x - 1, y) : 0;
+                const DWORD r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+                PX(239 + x, y) = (c & 0xFF000000) | (b << 16) | (r << 8) | g;
+            }
+        IDirect3DTexture8_AddRef(tex);
+        g_sheet = tex;
+        logf_("pick: cursor repainted\n");
+    }
+#undef PX
+    IDirect3DTexture8_UnlockRect(tex, 0);
+}
+
+static HRESULT STDMETHODCALLTYPE hSetTexture(IDirect3DDevice8 *dev, DWORD stage, IDirect3DBaseTexture8 *tex) {
+    if (tex && !g_sheet && (g_pick == 2 || g_pick == 3)) marker_repaint(tex);
+    return oSetTexture(dev, stage, tex);
+}
 static Present_t oPresent;
+
+/* Swap effect, as in the 360's Dramatic Change: the new ship shows as a white silhouette and white
+ * sparkles rise from it. The game poses the model itself and draws it with an identity world matrix,
+ * so the ship's parts are the draws whose vertices lie around the ship. */
+#define FX_FRAMES  75
+#define FX_WHITE   36           /* silhouette while the first 36 frames run */
+#define FX_RADIUS  60.0f
+#define FX_MIN_VERTS 24         /* leaves out bullet and effect quads */
+static int g_fx;                /* frames left */
+static float g_fxpos[3];        /* ship position this frame */
+static float g_fxat[2], g_fxup[2];  /* on screen: the ship, and the game's "up" per 1/480 of the picture */
+static int g_fxseen, g_fxhits;
+
+typedef HRESULT (STDMETHODCALLTYPE *Draw_t)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *DrawIdx_t)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *DrawUP_t)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, const void *, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *DrawIdxUP_t)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT, const void *, UINT);
+static Draw_t oDraw;
+static DrawIdx_t oDrawIdx;
+static DrawUP_t oDrawUP;
+static DrawIdxUP_t oDrawIdxUP;
+
+static int fx_project(const D3DMATRIX *v, const D3DMATRIX *p, const D3DVIEWPORT8 *vp, const float in[3], float out[2]) {
+    float a[4] = { in[0], in[1], in[2], 1.0f }, b[4], c[4];
+    for (int j = 0; j < 4; j++) b[j] = a[0] * v->m[0][j] + a[1] * v->m[1][j] + a[2] * v->m[2][j] + a[3] * v->m[3][j];
+    for (int j = 0; j < 4; j++) c[j] = b[0] * p->m[0][j] + b[1] * p->m[1][j] + b[2] * p->m[2][j] + b[3] * p->m[3][j];
+    if (c[3] < 0.001f) return 0;
+    out[0] = vp->X + (c[0] / c[3] * 0.5f + 0.5f) * vp->Width;
+    out[1] = vp->Y + (0.5f - c[1] / c[3] * 0.5f) * vp->Height;
+    return 1;
+}
+
+/* Returns 1 and turns the current draw white when it belongs to the ship. */
+static int fx_near(const void *vertex) {
+    const float *at = (const float *)vertex;
+    return fabsf(at[0] - g_fxpos[0]) <= FX_RADIUS && fabsf(at[1] - g_fxpos[1]) <= FX_RADIUS;
+}
+/* is the middle vertex of this vertex-buffer draw next to the ship? */
+static int fx_near_vb(IDirect3DDevice8 *dev, UINT first, UINT count, int indexed) {
+    IDirect3DVertexBuffer8 *vb = NULL;
+    IDirect3DIndexBuffer8 *ib = NULL;
+    UINT stride = 0, base = 0;
+    int near_ship = 0;
+    if (indexed && SUCCEEDED(IDirect3DDevice8_GetIndices(dev, &ib, &base)) && ib) IDirect3DIndexBuffer8_Release(ib);
+    if (FAILED(IDirect3DDevice8_GetStreamSource(dev, 0, &vb, &stride)) || !vb) return 0;
+    BYTE *data = NULL;
+    if (stride >= 12 && SUCCEEDED(IDirect3DVertexBuffer8_Lock(vb, (base + first + count / 2) * stride, stride, &data, D3DLOCK_READONLY))) {
+        near_ship = fx_near(data);
+        IDirect3DVertexBuffer8_Unlock(vb);
+    }
+    IDirect3DVertexBuffer8_Release(vb);
+    return near_ship;
+}
+
+/* Turns the current draw white; the caller has already matched it to the ship. */
+static int fx_begin(IDirect3DDevice8 *dev, DWORD saved[4]) {
+    D3DMATRIX w, v, p;
+    D3DVIEWPORT8 vp;
+    if (FAILED(IDirect3DDevice8_GetTransform(dev, D3DTS_WORLD, &w)) || w.m[3][0] || w.m[3][1] || w.m[3][2]) return 0;
+    if (!g_fxseen && SUCCEEDED(IDirect3DDevice8_GetTransform(dev, D3DTS_VIEW, &v)) &&
+        SUCCEEDED(IDirect3DDevice8_GetTransform(dev, D3DTS_PROJECTION, &p)) &&
+        SUCCEEDED(IDirect3DDevice8_GetViewport(dev, &vp))) {
+        const float above[3] = { g_fxpos[0], g_fxpos[1] - 50.0f, g_fxpos[2] };
+        float a[2], b[2];
+        if (fx_project(&v, &p, &vp, g_fxpos, a) && fx_project(&v, &p, &vp, above, b)) {
+            const float dx = b[0] - a[0], dy = b[1] - a[1], len = sqrtf(dx * dx + dy * dy);
+            if (len > 0.5f) { g_fxat[0] = a[0]; g_fxat[1] = a[1]; g_fxup[0] = dx / len; g_fxup[1] = dy / len; g_fxseen = 1; }
+        }
+    }
+    g_fxhits++;
+    IDirect3DDevice8_GetTextureStageState(dev, 0, D3DTSS_COLOROP, &saved[0]);
+    IDirect3DDevice8_GetTextureStageState(dev, 0, D3DTSS_COLORARG1, &saved[1]);
+    IDirect3DDevice8_GetTextureStageState(dev, 1, D3DTSS_COLOROP, &saved[2]);
+    IDirect3DDevice8_GetRenderState(dev, D3DRS_TEXTUREFACTOR, &saved[3]);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_TEXTUREFACTOR, 0xFFFFFFFF);
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+    IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    return 1;
+}
+static void fx_end(IDirect3DDevice8 *dev, const DWORD saved[4]) {
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLOROP, saved[0]);
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, saved[1]);
+    IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, saved[2]);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_TEXTUREFACTOR, saved[3]);
+}
+#define FX_WRAP(match, call) do { DWORD s[4]; const int on = g_fx > FX_FRAMES - FX_WHITE && (match) && fx_begin(dev, s); const HRESULT hr = call; if (on) fx_end(dev, s); return hr; } while (0)
+static HRESULT STDMETHODCALLTYPE hDraw(IDirect3DDevice8 *dev, D3DPRIMITIVETYPE t, UINT a, UINT b)
+{ FX_WRAP(t != D3DPT_POINTLIST && b * 3 >= FX_MIN_VERTS && fx_near_vb(dev, a, b, 0), oDraw(dev, t, a, b)); }
+static HRESULT STDMETHODCALLTYPE hDrawIdx(IDirect3DDevice8 *dev, D3DPRIMITIVETYPE t, UINT a, UINT b, UINT c, UINT d)
+{ FX_WRAP(b >= FX_MIN_VERTS && fx_near_vb(dev, a, b, 1), oDrawIdx(dev, t, a, b, c, d)); }
+static HRESULT STDMETHODCALLTYPE hDrawUP(IDirect3DDevice8 *dev, D3DPRIMITIVETYPE t, UINT a, const void *b, UINT c)
+{ FX_WRAP(a * 3 >= FX_MIN_VERTS && c >= 12 && fx_near(b), oDrawUP(dev, t, a, b, c)); }
+static HRESULT STDMETHODCALLTYPE hDrawIdxUP(IDirect3DDevice8 *dev, D3DPRIMITIVETYPE t, UINT a, UINT b, UINT c,
+                                            const void *d, D3DFORMAT e, const void *f, UINT g)
+{ FX_WRAP(b >= FX_MIN_VERTS && g >= 12 && fx_near((const BYTE *)f + (a + b / 2) * g), oDrawIdxUP(dev, t, a, b, c, d, e, f, g)); }
 
 typedef struct { float x, y, z, rhw; DWORD color; } SLVERT;
 #define SL_FVF       (D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
@@ -985,7 +1147,7 @@ static void draw_scanlines(IDirect3DDevice8 *dev)
     D3DSURFACE_DESC sd;
     D3DVIEWPORT8 oldvp, vp;
     DWORD block = 0;
-    if (g_scan_str <= 0) return;
+    if (!g_scan || g_scan_str <= 0) return;
     if (FAILED(IDirect3DDevice8_GetRenderTarget(dev, &rt)) || !rt) return;
     const HRESULT got = IDirect3DSurface8_GetDesc(rt, &sd);
     IDirect3DSurface8_Release(rt);
@@ -1010,7 +1172,7 @@ static void draw_scanlines(IDirect3DDevice8 *dev)
 /* The game is left alone: it draws its 640x480 frame into its own back buffer as always (an earlier version gave it an
    off-screen render target instead, and its 3D polygons came out wrong). Instead of presenting that frame, hPresent copies it to
    system memory, turns and scales it in software (bilinear) into a bitmap the size of the picture, and draws that on the window.
-   Used for Rotation=90/180/270 and for fullscreen with KeepAspect=1. Scanlines are applied here, at the output's resolution. */
+   Used for TateMode=0 and for fullscreen with KeepAspect=1. Scanlines are applied here, at the output's resolution. */
 static IDirect3DSurface8 *g_rsys;        /* system-memory copy of the game's back buffer */
 static UINT g_rsw, g_rsh;
 static DWORD *g_rdib;                    /* the turned picture */
@@ -1127,6 +1289,7 @@ static int rot_blit(IDirect3DDevice8 *dev)
         const double u = (g_rot == 180 || g_rot == 270) ? 1.0 - X : X;      // 0, 180: game x; 90: game y = X; 270: game y = 1 - X
         const int n = swap ? H : W;
         double pos = u * n - 0.5; if (pos < 0) pos = 0; if (pos > n - 1) pos = n - 1;
+        if (!g_smooth) { pos = (int)(u * n); if (pos > n - 1) pos = n - 1; }
         ci[ox] = (int)pos; cf[ox] = (int)((pos - ci[ox]) * 256.0 + 0.5);
     }
     for (int oy = 0; oy < dh; oy++) {
@@ -1134,6 +1297,7 @@ static int rot_blit(IDirect3DDevice8 *dev)
         const double v = (g_rot == 90 || g_rot == 180) ? 1.0 - Y : Y;       // 0, 180: game y; 90: game x = 1 - Y; 270: game x = Y
         const int n = swap ? W : H;
         double pos = v * n - 0.5; if (pos < 0) pos = 0; if (pos > n - 1) pos = n - 1;
+        if (!g_smooth) { pos = (int)(v * n); if (pos > n - 1) pos = n - 1; }
         ri[oy] = (int)pos; rf[oy] = (int)((pos - ri[oy]) * 256.0 + 0.5);
     }
 
@@ -1173,8 +1337,491 @@ static int rot_blit(IDirect3DDevice8 *dev)
 }
 
 
+/* ---- mode select ------------------------------------------------------------------------------------------------ */
+/* game.exe patched by the web patcher (index.html) no longer draws "PRESS START BUTTON TO START" on the title once there is
+   a credit; it sets the byte at MS_FLAG instead. While that keeps happening the shim draws ORIGINAL ARCADE and DRAMATIC
+   CHANGE MODE there, with an arrow on the highlighted one (Up/Down to choose). The choice is kept at MS_CHOICE
+   (0 = original, 1 = dramatic change) for the game patch to use. Both addresses are unused padding at the end of .data. */
+#define MS_FLAG   ((volatile BYTE *)0x727FF0)
+#define MS_CHOICE ((volatile DWORD *)0x727FF4)
+enum { MS_TW = 512, MS_TH = 128 };
+static IDirect3DTexture8 *g_mstex;
+static int g_mssel, g_msdrawn = -1, g_msfail;
+
+static int ms_patched(void)
+{
+    static int known = -1;
+    static const BYTE sig[7] = { 0xC6, 0x05, 0xF0, 0x7F, 0x72, 0x00, 0x01 };   /* mov byte [MS_FLAG], 1 */
+    if (known < 0) {
+        known = !IsBadReadPtr((void *)0x472CBE, sizeof sig) && !memcmp((void *)0x472CBE, sig, sizeof sig);
+        logf_("mode select: patched game.exe %s\n", known ? "found" : "not found");
+    }
+    return known;
+}
+
+/* white text with a black outline, rendered with GDI, turned into an ARGB texture */
+static void ms_fill(DWORD *px, int pitch, int sel, const WCHAR *const name[2])
+{
+    BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = MS_TW; bi.bmiHeader.biHeight = -MS_TH;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    DWORD *bits = NULL;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    HFONT font = CreateFontW(34, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Arial");
+    if (dc && bmp && bits && font) {
+        SelectObject(dc, bmp); SelectObject(dc, font); SetBkMode(dc, TRANSPARENT);
+        for (int y = 0; y < MS_TH; y++) for (int x = 0; x < MS_TW; x++) px[y * pitch + x] = 0;
+        for (int pass = 0; pass < 2; pass++) {             /* 0 = coverage of the outline, 1 = of the letters */
+            memset(bits, 0, MS_TW * MS_TH * 4);
+            SetTextColor(dc, RGB(255, 255, 255));
+            for (int i = 0; i < 2; i++) {
+                SIZE sz; GetTextExtentPoint32W(dc, name[i], lstrlenW(name[i]), &sz);
+                const int x = (MS_TW - sz.cx) / 2 + 16, y = 16 + i * 56;
+                for (int oy = -3; oy <= 3; oy++) for (int ox = -3; ox <= 3; ox++) {
+                    if (pass == 1 && (ox || oy)) continue;
+                    TextOutW(dc, x + ox, y + oy, name[i], lstrlenW(name[i]));
+                    if (i == sel) TextOutW(dc, x - 36 + ox, y + oy, L"\x25BA", 1);   /* the arrow */
+                }
+            }
+            GdiFlush();
+            for (int y = 0; y < MS_TH; y++) for (int x = 0; x < MS_TW; x++) {
+                const DWORD a = bits[y * MS_TW + x] & 0xFF;
+                const DWORD rgb = (y < MS_TH / 2) == (sel == 0) ? 0xFFE040 : 0xFFFFFF;   /* highlighted line in yellow */
+                if (!a) continue;
+                if (pass == 0) px[y * pitch + x] = a << 24;
+                else {
+                    const DWORD r = ((rgb >> 16) & 255) * a / 255, g = ((rgb >> 8) & 255) * a / 255, b = (rgb & 255) * a / 255;
+                    px[y * pitch + x] = (px[y * pitch + x] & 0xFF000000u) | (a == 255 ? 0xFF000000u : 0) | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+    if (font) DeleteObject(font);
+    if (bmp) DeleteObject(bmp);
+    if (dc) DeleteDC(dc);
+}
+
+typedef struct { float x, y, z, rhw, u, v; } MSVERT;
+
+static void ms_quad(IDirect3DDevice8 *dev, IDirect3DTexture8 *tex, float w, float cy);
+
+static void ms_draw(IDirect3DDevice8 *dev)
+{
+    static const WCHAR *const name[2] = { L"ORIGINAL ARCADE", L"DRAMATIC CHANGE MODE" };
+    D3DLOCKED_RECT lr;
+    if (g_msfail) return;
+    if (!g_mstex) {
+        if (FAILED(IDirect3DDevice8_CreateTexture(dev, MS_TW, MS_TH, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_mstex))) {
+            g_msfail = 1; logf_("mode select: no texture\n"); return;
+        }
+        g_msdrawn = -1;
+    }
+    if (g_msdrawn != g_mssel && SUCCEEDED(IDirect3DTexture8_LockRect(g_mstex, 0, &lr, NULL, 0))) {
+        ms_fill((DWORD *)lr.pBits, lr.Pitch / 4, g_mssel, name);
+        IDirect3DTexture8_UnlockRect(g_mstex, 0);
+        g_msdrawn = g_mssel;
+    }
+    ms_quad(dev, g_mstex, 400.0f, 320.0f);
+}
+
+static void ms_quad(IDirect3DDevice8 *dev, IDirect3DTexture8 *tex, float w, float cy)
+{
+    DWORD block = 0;
+    if (FAILED(IDirect3DDevice8_CreateStateBlock(dev, D3DSBT_ALL, &block))) return;
+    /* The game draws its upright 480x640 picture on its side in the 640x480 frame: upright (X, Y) is frame (640 - Y, X). */
+    const float h = w * MS_TH / MS_TW, cx = 240.0f;
+    const float X0 = cx - w / 2, X1 = cx + w / 2, Y0 = cy - h / 2, Y1 = cy + h / 2;
+    const MSVERT q[4] = {
+        { 640.0f - Y0 - 0.5f, X0 - 0.5f, 0, 1, 0, 0 }, { 640.0f - Y0 - 0.5f, X1 - 0.5f, 0, 1, 1, 0 },
+        { 640.0f - Y1 - 0.5f, X0 - 0.5f, 0, 1, 0, 1 }, { 640.0f - Y1 - 0.5f, X1 - 0.5f, 0, 1, 1, 1 } };
+    if (SUCCEEDED(IDirect3DDevice8_BeginScene(dev))) {
+        IDirect3DDevice8_SetVertexShader(dev, D3DFVF_XYZRHW | D3DFVF_TEX1);
+        IDirect3DDevice8_SetPixelShader(dev, 0);
+        IDirect3DDevice8_SetTexture(dev, 0, (IDirect3DBaseTexture8 *)tex);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_TEXCOORDINDEX, 0);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+        IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, TRUE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ZENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_FOGENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_SPECULARENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_FILLMODE, D3DFILL_SOLID);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0xF);
+        IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, q, sizeof(MSVERT));
+        IDirect3DDevice8_EndScene(dev);
+    }
+    IDirect3DDevice8_ApplyStateBlock(dev, block);
+    IDirect3DDevice8_DeleteStateBlock(dev, block);
+}
+
+/* Dramatic Change Mode: the partner pick and the character swap.
+ * Characters are 0..9 in the game's own order. */
+static volatile DWORD g_partner_bit;               /* ORed into the game's dialogue lookup */
+
+typedef void (__attribute__((thiscall)) *create_player_fn)(void *mgr, int player, int sel, int a3, int a4);
+typedef void (__attribute__((thiscall)) *set_state_fn)(void *obj, int what, int arg);
+static create_player_fn g_create_orig;
+
+/* every ship the game creates passes here: 0x421EDD is the character select preview, anything else
+ * from the game is past it */
+static void __attribute__((thiscall)) h_create(void *mgr, int player, int sel, int a3, int a4) {
+    DWORD from = (DWORD)__builtin_return_address(0);
+    if (player == 0 && from < 0x600000) {          /* not our own swap call */
+        g_insel = from == 0x421EDD;
+        if (g_insel) g_home = sel / 2;
+    } else if (player == 1 && from == 0x421EDD && (g_pick == 2 || g_pick == 3)) {
+        g_partner = sel / 2;                        /* player 2's cursor is the second pick */
+    }
+    g_create_orig(mgr, player, sel, a3, a4);
+}
+
+/* code cave in the dialogue selector (0x48EEFA): edi holds one bit per playing character;
+ * with a single player, add the partner's bit so the game picks the pair's dialogue */
+static void hook_dialogue(void) {
+    static int done;
+    static const BYTE head[12] = { 0x33, 0xD2, 0xB8, 0x01, 0, 0, 0, 0xB9, 0x48, 0xAA, 0x62, 0x00 };
+    BYTE *f = (BYTE *)0x48EEFA, *c;
+    DWORD old;
+    int n = 0;
+    if (done || memcmp(f, head, sizeof head)) return;
+    c = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!c) return;
+    static const BYTE one[] = { 0x85, 0xFF, 0x74, 0x0F,      /* test edi,edi; jz skip */
+                                0x8D, 0x47, 0xFF,            /* lea eax,[edi-1] */
+                                0x85, 0xC7, 0x75, 0x08,      /* test edi,eax; jnz skip (2 players) */
+                                0x0B, 0x3D };                /* or edi,[g_partner_bit] */
+    memcpy(c, one, sizeof one); n = sizeof one;
+    *(DWORD *)(c + n) = (DWORD)&g_partner_bit; n += 4;
+    c[n++] = 0x90; c[n++] = 0x90;                            /* skip: */
+    memcpy(c + n, head, sizeof head); n += sizeof head;
+    c[n] = 0xE9; *(DWORD *)(c + n + 1) = (DWORD)((f + 12) - (c + n + 5));
+    if (!VirtualProtect(f, 12, PAGE_EXECUTE_READWRITE, &old)) return;
+    memset(f, 0x90, 12);
+    f[0] = 0xE9; *(DWORD *)(f + 1) = (DWORD)(c - (f + 5));
+    VirtualProtect(f, 12, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f, 12);
+    done = 1;
+}
+
+static void hook_create(void) {
+    static const BYTE head[6] = { 0x83, 0xEC, 0x50, 0x53, 0x55, 0x56 };
+    BYTE *f = (BYTE *)0x49BF50, *tr;
+    DWORD old;
+    if (g_create_orig || memcmp(f, head, 6)) return;
+    tr = (BYTE *)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tr) return;
+    memcpy(tr, head, 6);
+    tr[6] = 0xE9; *(DWORD *)(tr + 7) = (DWORD)((f + 6) - (tr + 11));
+    g_create_orig = (create_player_fn)tr;
+    if (!VirtualProtect(f, 6, PAGE_EXECUTE_READWRITE, &old)) return;
+    f[0] = 0xE9; *(DWORD *)(f + 1) = (DWORD)((BYTE *)h_create - (f + 5)); f[5] = 0x90;
+    VirtualProtect(f, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f, 6);
+}
+
+/* Homing objects (0x4AF830, 0x4AFBE6) keep a pointer to the ship they fly to. A swap destroys that
+ * ship, and the next call through the old pointer crashes. Both readers now look up the current ship
+ * of the stored player index ([obj+0x6C]) instead of using the stored pointer ([obj+0x68]). */
+static void code_cave(DWORD at, int len, const BYTE *head, const BYTE *code, int n, DWORD back) {
+    BYTE *f = (BYTE *)at, *c;
+    DWORD old;
+    if (memcmp(f, head, len)) return;
+    c = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!c) return;
+    memcpy(c, code, n);
+    if (back) { c[n] = 0xE9; *(DWORD *)(c + n + 1) = (DWORD)((BYTE *)back - (c + n + 5)); }
+    if (!VirtualProtect(f, len, PAGE_EXECUTE_READWRITE, &old)) return;
+    memset(f, 0x90, len);
+    f[0] = 0xE9; *(DWORD *)(f + 1) = (DWORD)(c - (f + 5));
+    VirtualProtect(f, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f, len);
+}
+
+static void hook_homing(void) {
+    static int done;
+    static const BYTE head1[5] = { 0x8B, 0x46, 0x68, 0x5E, 0xC3 };          /* mov eax,[esi+68]; pop esi; ret */
+    static const BYTE code1[] = { 0x8B, 0x46, 0x6C,                          /* mov eax,[esi+6C] */
+                                  0x8B, 0x04, 0x85, 0x08, 0xC6, 0x6D, 0x00,  /* mov eax,[eax*4+6DC608] */
+                                  0x5E, 0xC3 };
+    /* test al,al; jne; xor ecx,ecx; jmp; mov ecx,[esi+68]; mov eax,[esi+50] */
+    static const BYTE head2[14] = { 0x84, 0xC0, 0x75, 0x04, 0x33, 0xC9, 0xEB, 0x03, 0x8B, 0x4E, 0x68, 0x8B, 0x46, 0x50 };
+    static const BYTE code2[] = { 0x84, 0xC0, 0x74, 0x0C,                    /* test al,al; jz none */
+                                  0x8B, 0x4E, 0x6C,                          /* mov ecx,[esi+6C] */
+                                  0x8B, 0x0C, 0x8D, 0x08, 0xC6, 0x6D, 0x00,  /* mov ecx,[ecx*4+6DC608] */
+                                  0xEB, 0x02, 0x33, 0xC9,                    /* jmp on; none: xor ecx,ecx */
+                                  0x8B, 0x46, 0x50 };                        /* on: mov eax,[esi+50] */
+    if (done) return;
+    done = 1;
+    code_cave(0x4AF849, sizeof head1, head1, code1, sizeof code1, 0);
+    code_cave(0x4AFBF4, sizeof head2, head2, code2, sizeof code2, 0x4AFC02);
+    logf_("swap: homing fix installed\n");
+}
+
+/* The second pick uses the game's own two-player character select, which is laid out like the Xbox
+ * 360's Dramatic Change screen. When player 1 confirms a form, that press is held back, player 2 is
+ * joined with a free coin, the press is then delivered, and player 1's pad drives player 2's cursor.
+ * Once character select is over, player 2 is removed again (dc_tick). Runs once per input poll. */
+static void dc_filter(unsigned *p0, unsigned *p1) {
+    static unsigned prev;
+    static DWORD since;
+    static int released;
+    const unsigned A = 1u << IN_B1, B = 1u << IN_B2;
+    const unsigned in = *p0, edge = in & ~prev;
+    prev = in;
+    if (g_pick == 4) return;
+    if (!ms_patched() || *MS_CHOICE != 1 || g_home < 0) { g_pick = 0; return; }
+    if (!g_insel) { g_pick = g_pick >= 2 ? 4 : 0; return; }
+    if (g_pick == 0) {
+        if ((edge & A) && *(int *)(0x714DF8 + 0xCC) == -1) g_pick = 1;   /* not with a real player 2 */
+    } else if (g_pick == 1) {
+        if (edge & B) g_pick = 0;
+        else if (edge & A) {
+            g_coins[1]++;
+            since = GetTickCount(); g_pick = 2;
+            *p0 = 0;
+            logf_("pick: first %d, joining player 2\n", g_home);
+        }
+    } else if (g_pick == 2) {
+        const DWORD ms = GetTickCount() - since;
+        *p0 = 0;
+        if (ms >= 300 && ms < 500)   *p1 |= 1u << IN_START;
+        if (ms >= 1200 && ms < 1400) *p0 = A;       /* player 1's form confirm, delivered now */
+        if (ms >= 1600) { g_pick = 3; released = 0; }
+    } else {                                        /* 3: player 1's pad is player 2's */
+        if (!in) released = 1;
+        *p1 = released ? in & ~((1u << IN_START) | (1u << IN_COIN)) : 0;
+        *p0 = in & ((1u << IN_COIN) | (1u << IN_SERVICE) | (1u << IN_TEST));
+    }
+}
+
+/* button 5 in play: swap player 1's ship with the game's own
+ * create routine (destroy, create, set up), then switch it on as the continue path does */
+/* the ship's position: the translation row of its model matrix */
+static float *ship_pos(BYTE *obj) {
+    typedef BYTE *(__attribute__((thiscall)) *get_fn)(void *);
+    BYTE *node = ((get_fn)(*(void ***)obj)[0x38 / 4])(obj);
+    if (!node) return NULL;
+    BYTE *m = ((get_fn)(*(void ***)node)[0x70 / 4])(node);
+    return m ? (float *)(m + 0x30) : NULL;
+}
+
+static float g_hold[3];             /* where a swapped-in ship is held */
+static int g_holding;               /* frames left of holding it there */
+typedef int (__attribute__((thiscall)) *ship_update_fn)(void *ship, int arg);
+
+/* The fly-in moves the ship in its update and the game draws straight after, so the position has
+ * to be put back here; writing it at Present is too late and shows as a warp. */
+static int __attribute__((thiscall)) h_ship_update(void *ship, int arg) {
+    const int r = ((ship_update_fn)0x4B86D0)(ship, arg);
+    if (g_holding && ship == *(void **)0x6DC608) {
+        float *at = ship_pos(ship);
+        if (at) memcpy(at, g_hold, sizeof g_hold);
+    }
+    return r;
+}
+
+static void hook_ship_update(void) {
+    static const DWORD slot[11] = { 0x62D06C, 0x62D18C, 0x62D2B4, 0x62D3DC, 0x62D504, 0x62D62C,
+                                    0x62D754, 0x62D87C, 0x62D9A4, 0x62DACC, 0x62DBF4 };
+    static int done;
+    if (done) return;
+    done = 1;
+    for (int i = 0; i < 11; i++) {
+        DWORD old;
+        if (*(DWORD *)slot[i] != 0x4B86D0) continue;
+        VirtualProtect((void *)slot[i], 4, PAGE_EXECUTE_READWRITE, &old);
+        *(void **)slot[i] = (void *)h_ship_update;
+        VirtualProtect((void *)slot[i], 4, old, &old);
+    }
+}
+
+static void dc_tick(void) {
+    static int restore;              /* frames until the old position is written back */
+    static int collect;              /* frames left of pulling every coin to the ship */
+    static unsigned prev;
+    unsigned now = g_menu_in & (1u << IN_B5), edge = now & ~prev;
+    prev = now;
+    if (!ms_patched()) return;
+    if (g_fx && *(BYTE **)0x6DC608 && !restore) {      /* follow the ship */
+        float *at = ship_pos(*(BYTE **)0x6DC608);
+        if (at) memcpy(g_fxpos, at, sizeof g_fxpos);
+    }
+    if (collect && *(BYTE **)0x6DC608) {
+        typedef BYTE *(__attribute__((thiscall)) *next_fn)(void *);
+        void *list = (void *)0x704AD8;                    /* the live coins */
+        int n = 0;
+        collect--;
+        for (BYTE *o = ((next_fn)(*(void ***)list)[0])(list); o && n < 2048; o = ((next_fn)(*(void ***)o)[2])(o), n++) {
+            const int state = *(int *)(o + 0x48);
+            if (state == 1 || state == 2 || state == 4) continue;   /* already on the way to a player */
+            if (*(float *)(o + 0x60) < 0.0f) continue;             /* still popping out: not collectable yet */
+            *(int *)(o + 0x48) = 2;                                /* fly to the player, as when picked up */
+            *(BYTE **)(o + 0x68) = *(BYTE **)0x6DC608;
+            *(int *)(o + 0x6C) = 0;
+        }
+    }
+    if (g_holding) g_holding--;
+    if (restore && --restore == 0) {
+        BYTE *ship = *(BYTE **)0x6DC608;
+        if (ship) {                /* the entry barrier lasts 4 s; a swap gets 2 s in all */
+            typedef void (__attribute__((thiscall)) *barrier_fn)(void *ship, int a, int frames);
+            ((barrier_fn)0x4BEF80)(ship, 0, 120 - 12);
+        }
+    }
+    hook_create(); hook_dialogue(); hook_homing(); hook_ship_update();
+    if (g_sheet && g_pick != 2 && g_pick != 3) marker_restore();
+    if (g_pick == 4) {             /* character select is over: the borrowed player 2 leaves */
+        typedef void (__attribute__((thiscall)) *remove_player_fn)(void *mgr, int player);
+        ((remove_player_fn)0x48F500)((void *)0x714DF8, 1);
+        g_pick = 0;
+        logf_("pick: second %d, player 2 removed\n", g_partner);
+    }
+    if (*MS_CHOICE != 1) { g_partner_bit = 0; return; }
+    if (g_home >= 0) {
+        if (g_partner < 0) g_partner = (g_home + 1) % 10;
+        if (!g_insel && g_partner == g_home) g_partner = (g_partner + 1) % 10;
+        g_partner_bit = 1u << g_partner;
+    }
+    if (!edge || g_insel || g_home < 0) return;
+    BYTE *obj = *(BYTE **)0x6DC608;
+    if (!obj || *(int *)(obj + 0xF0) != 3) return;   /* only in normal play: not while hit or arriving */
+    static DWORD swapped;
+    if (swapped && GetTickCount() - swapped < 5000) return;   /* 5 s cooldown */
+    swapped = GetTickCount();
+    int sel = *(int *)(obj + 0xE4), a3 = *(int *)(obj + 0xE8), chr = sel / 2;
+    int next = chr == g_home ? g_partner : g_home;
+    logf_("swap: %d -> %d\n", chr, next);
+    if (*(DWORD *)0x6FC058 == 0x62E76C) {      /* every enemy shot becomes a coin */
+        typedef BYTE *(__attribute__((thiscall)) *next_fn)(void *);
+        typedef struct { float x, y, z, w; } vec4;
+        typedef void *(__attribute__((thiscall)) *coin_fn)(void *coins, vec4 at, int owner, int kind);
+        typedef void (__attribute__((thiscall)) *cancel_fn)(void *shots, int effect);
+        void *list = (void *)(0x6FC058 + 0x84);             /* the live shots */
+        int n = 0;
+        for (BYTE *o = ((next_fn)(*(void ***)list)[0])(list); o && n < 2048; o = ((next_fn)(*(void ***)o)[2])(o), n++) {
+            const vec4 at = { *(float *)(o + 0x14), *(float *)(o + 0x18), 0, 0 };
+            ((coin_fn)0x4B01F0)((void *)0x702EF0, at, 0, 3);    /* 3: the scattering coin enemies drop */
+        }
+        ((cancel_fn)0x48A990)((void *)0x6FC058, 1);        /* the game's own cancel removes the shots */
+        logf_("swap: %d shots to coins\n", n);
+        collect = 90;                                      /* and all coins are collected, once they have popped out */
+    }
+    float *pos = ship_pos(obj);
+    const int have = pos != NULL;
+    if (have) memcpy(g_hold, pos, sizeof g_hold);
+    const int life = *(int *)(obj + 0xF4);                /* a new ship starts with full life */
+    const int bombs = *(int *)(obj + 0xF8);               /* and the starting number of bombs */
+    ((create_player_fn)0x49BF50)((void *)0x714DF8, 0, next * 2 + (sel & 1), next * 2 + (a3 & 1), next);
+    obj = *(BYTE **)0x6DC608;
+    if (obj) {
+        set_state_fn set = (set_state_fn)(*(void ***)obj)[0x34 / 4];
+        set(obj, 1, 0);
+        set(obj, 2, 0);
+        *(int *)(obj + 0xF4) = life;
+        *(int *)(obj + 0xF8) = bombs;
+        /* The new ship flies in as at the start of a stage. Jump near the end of that (it is made
+         * visible at t = 25 and takes control at the end) and hold it where the old one was. */
+        float *times = *(float **)(obj + 0x5A0 + 0x10);
+        if (times) { times[1] = 30.0f; *(float *)(obj + 0x5A0 + 0x1C) = 24.0f; }
+        if (have) {
+            memcpy(g_fxpos, g_hold, sizeof g_hold);
+            g_fx = FX_FRAMES; g_fxseen = g_fxhits = 0;
+            g_holding = 12;
+            restore = 12;          /* shorten the barrier once the fly-in has ended */
+        }
+    }
+}
+
+
+static void fx_sparkles(IDirect3DDevice8 *dev)
+{
+    static SLVERT v[80 * 6];
+    DWORD block;
+    int n = 0;
+    if (!g_fx) return;
+    const int age = FX_FRAMES - g_fx;
+    if (--g_fx == 0) logf_("swap: effect done, %d ship draws whitened\n", g_fxhits);
+    if (!g_fxseen) return;
+    const float ux = g_fxup[0], uy = g_fxup[1], rx = -uy, ry = ux;
+    for (int i = 0; i < 80; i++) {
+        const unsigned h = (unsigned)(i + 1) * 2654435761u;
+        const float side = (float)((h >> 8) % 45) - 22.0f, start = (float)((h >> 16) % 60) - 30.0f;
+        const float speed = 1.0f + (float)((h >> 24) % 60) / 10.0f;
+        const float up = start + speed * age, size = (2.0f + (float)(h % 3)) * g_fx / FX_FRAMES;
+        const float x = g_fxat[0] + rx * side + ux * up, y = g_fxat[1] + ry * side + uy * up;
+        const DWORD col = D3DCOLOR_ARGB(255 * g_fx / FX_FRAMES, 255, 255, 255);
+        const float q[6][2] = { { 0, -size }, { size, 0 }, { 0, size }, { 0, -size }, { 0, size }, { -size, 0 } };
+        for (int k = 0; k < 6; k++, n++) {
+            v[n].x = x + q[k][0]; v[n].y = y + q[k][1]; v[n].z = 0; v[n].rhw = 1; v[n].color = col;
+        }
+    }
+    if (FAILED(IDirect3DDevice8_CreateStateBlock(dev, D3DSBT_ALL, &block))) return;
+    if (SUCCEEDED(IDirect3DDevice8_BeginScene(dev))) {
+        IDirect3DDevice8_SetPixelShader(dev, 0);
+        IDirect3DDevice8_SetVertexShader(dev, SL_FVF);
+        IDirect3DDevice8_SetTexture(dev, 0, NULL);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ZENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_FOGENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, TRUE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, (UINT)n / 3, v, sizeof v[0]);
+        IDirect3DDevice8_EndScene(dev);
+    }
+    IDirect3DDevice8_ApplyStateBlock(dev, block);
+    IDirect3DDevice8_DeleteStateBlock(dev, block);
+}
+
+static void menu_overlay(IDirect3DDevice8 *dev)
+{
+    static unsigned prev;
+    static int was;
+    static DWORD last;
+    if (!ms_patched()) return;
+    const DWORD now = GetTickCount();
+    if (*MS_FLAG) { *MS_FLAG = 0; last = now; }
+    const int active = last && now - last < 700;          /* the prompt blinks: hold the menu between blinks */
+    const unsigned in = g_menu_in, edge = in & ~prev;
+    prev = in;
+    if (active && !was) { g_mssel = 0; logf_("mode select: shown\n"); }
+    if (!active && was) logf_("mode select: gone, choice %d\n", g_mssel);
+    was = active;
+    if (!active) return;
+    if (edge & (1u << IN_UP))   g_mssel = 0;
+    if (edge & (1u << IN_DOWN)) g_mssel = 1;
+    *MS_CHOICE = (DWORD)g_mssel;
+    ms_draw(dev);
+}
+
 static HRESULT STDMETHODCALLTYPE hPresent(IDirect3DDevice8 *dev, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *rgn)
 {
+    fx_sparkles(dev);
+    menu_overlay(dev);
+    dc_tick();                                                      // into the game's frame, so it turns with it
     if (g_rotwnd && rot_blit(dev)) { frame_limit(); return D3D_OK; }       // turned and drawn on the window instead of presenting
     draw_scanlines(dev);
     const HRESULT hr = oPresent(dev, src, dst, wnd, rgn);
@@ -1206,9 +1853,16 @@ static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVT
         oReset = (Reset_t)(*out)->lpVtbl->Reset;
         patch_ptr((void **)&(*out)->lpVtbl->Reset, (void *)hReset);
     }
-    if (SUCCEEDED(hr) && *out && (g_scan || g_pipe || g_sync || g_fps > 0) && !oPresent) {
+    if (SUCCEEDED(hr) && *out && !oPresent) {
         oPresent = (Present_t)(*out)->lpVtbl->Present;
         patch_ptr((void **)&(*out)->lpVtbl->Present, (void *)hPresent);
+        oSetTexture = (SetTexture_t)(*out)->lpVtbl->SetTexture;
+        patch_ptr((void **)&(*out)->lpVtbl->SetTexture, (void *)hSetTexture);
+#define HOOK_DRAW(name, type, orig, mine) orig = (type)(*out)->lpVtbl->name; patch_ptr((void **)&(*out)->lpVtbl->name, (void *)mine)
+        HOOK_DRAW(DrawPrimitive, Draw_t, oDraw, hDraw);
+        HOOK_DRAW(DrawIndexedPrimitive, DrawIdx_t, oDrawIdx, hDrawIdx);
+        HOOK_DRAW(DrawPrimitiveUP, DrawUP_t, oDrawUP, hDrawUP);
+        HOOK_DRAW(DrawIndexedPrimitiveUP, DrawIdxUP_t, oDrawIdxUP, hDrawIdxUP);
         logf_("d3d: Present hooked, frame limit %d\n", g_fps);
         if (g_scan) logf_("scanlines: on, strength %d, every %d px, %s\n", g_scan_str, g_scan_gap, g_scan_vert ? "vertical" : "horizontal");
     }
@@ -1296,8 +1950,9 @@ static void install(void)
     }
     if (ini_int("Debug", "Log", 0)) g_log = fopen(g_logpath, "w");
     g_windowed = ini_int("Video", "Windowed", 1);
+    g_smooth   = ini_int("Video", "Smoothing", 0) != 0;
     g_winscale = ini_int("Video", "WindowScale", 1);
-    g_rot      = ini_int("Video", "Rotation", 0);
+    g_rot      = ini_int("Video", "TateMode", 1) ? 0 : 90;
     g_sync     = ini_int("Video", "SyncFrames", 1);
     g_fps      = ini_int("Video", "FrameRate", 60);
     g_bufs     = ini_int("Video", "BackBuffers", 1);
@@ -1305,7 +1960,8 @@ static void install(void)
     if (g_rot != 90 && g_rot != 180 && g_rot != 270) g_rot = 0;
     g_keep     = ini_int("Video", "KeepAspect", 1) != 0;
     g_exclusive = !g_windowed && ini_int("Video", "Exclusive", 0) != 0;
-    if (g_exclusive) { g_rot = 0; g_keep = 0; }
+    if (g_rot) g_exclusive = 0;          /* exclusive fullscreen cannot turn the picture, so TateMode=0 wins */
+    if (g_exclusive) g_keep = 0;
     g_pipe     = g_rot || (!g_windowed && g_keep);
     g_scan     = ini_int("Video", "Scanlines", 0);
     g_scan_str = ini_int("Video", "ScanlineStrength", 40);

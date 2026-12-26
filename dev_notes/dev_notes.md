@@ -29,9 +29,15 @@ Everything needed to build and keep working on this project. Update this file wh
 - **Origin:** a trimmed copy of the GigaWing Generations shim (`D:\GitHub\GigaWing_Generations_Arrange\shim_src\shim.c`) with its game-specific parts removed (mode select overlay, English menu and test-menu patches, `.gwg` section checks). Homura (`D:\GitHub\Homura_Uncensored\src\shim.c`) was the reference for the rotation fix.
 - **Buttons:** four buttons, `Button1` to `Button4`, sent as JVS push 1 to 4 (player byte 0: push 1 = `0x02`, push 2 = `0x01`; byte 1: push 3 = `0x80`, push 4 = `0x40`). There is no rapid fire (removed on the user's request; the GigaWing `RapidFire`/`AutofireRate` keys and the old `Shot`/`Bomb` names are gone). Keyboard Z X C V, pad A B X Y, USB pad 1 to 4 are the stock keys; the stock ini is the user's own layout (below).
 - **Default ini** (`DEFAULT_INI` in `shim.c`, the user's own settings, 2026-12-20): `Windowed=0`, `KeepAspect=0`, `Monitor=2`, `Scanlines=1`, `ScanlineStrength=50`; pad `Button1=X`, `Button2=RB`, `Button3=Y`, `Button4=A`, `Coin=LT`, `Service=RS`, `Test=LS`; `[Joystick] Enabled=0`. Everything else as in GigaWing. The ini is only written when it does not exist, so an old ini keeps its own values.
-- **Fullscreen:** `Windowed=0` + `KeepAspect=0` + `Rotation=0` is the original exclusive fullscreen (the monitor stretches 640x480). `KeepAspect=1` or any rotation uses a borderless window over the monitor and the software path below.
+- **Fullscreen:** `Windowed=0` + `KeepAspect=0` + `TateMode=1` is the original exclusive fullscreen (the monitor stretches 640x480). `KeepAspect=1` or any rotation uses a borderless window over the monitor and the software path below.
 
 - **`Exclusive` (2026-12-21, like Homura):** `[Video] Exclusive=1` with `Windowed=0` forces exclusive fullscreen (`g_rot` and `g_keep` are cleared). An ini without the key behaves as before (`KeepAspect=0` without rotation is also exclusive). `ChangeDisplaySettingsA`, which the game calls itself, is blocked in windowed and borderless modes. Built, not yet tested.
+
+- **`TateMode` (2026-12-26, replaces `Rotation`, on the user's request):** on/off. `0` = rotate 90 degrees, `1` (default, also when the key is missing) = no rotation. 180 and 270 can no longer be chosen; an old `Rotation` key is ignored. The `Rotation=N` mentions elsewhere in these notes are from before this change.
+
+- **`TateMode=0` overrides `Exclusive=1`** (2026-12-26): the user found tate did nothing with `Windowed=0`, because the default `Exclusive=1` cleared the rotation. Now rotation clears `g_exclusive` and fullscreen is the borderless software path.
+
+- **`Smoothing` (2026-12-26):** `0` makes `rot_blit` take the nearest pixel instead of bilinear. Only the software path; the GPU/monitor stretch of the other modes is not controlled by the shim. Default 0 (the user's choice).
 
 ### Rotation / KeepAspect: software path (2026-12-20)
 
@@ -47,7 +53,57 @@ Everything needed to build and keep working on this project. Update this file wh
 
 The game posts `WM_CLOSE` to its own window with `PostMessageA` (two call sites, `0x425DE9` and `0x460993`) and then exits. As in Homura, the shim hooks `PostMessageA` and `ExitProcess`: after such a close it starts `game.exe` again. Esc (`PostQuitMessage` in the window procedure) and the window's close button still quit. Which of the two call sites is the test menu's is not identified, so another game-initiated close would also restart. Built, waiting for the user's test. This replaces the "test-menu EXIT patch" listed above as not ported.
 
+### Mode select and web patcher (2026-12-26)
+
+- **Web patcher** (`index.html`): built from the user's Homura patcher page. Checks `game.exe` by SHA-256 (2.6 MB build `e7404f84...`), edits it and returns a zip with `game.exe` and `d3d8.dll`. After every shim rebuild run `python patcher/embed_dll.py`, or the page hands out the old DLL.
+- **Patch:** the title draw at `0x472BF0` prints `PRESS START BUTTON` / `TO START` in two branches, `0x472C79` (with `add esp,0x20` at `0x472C8F`, changed to `0x10`) and `0x472CBE`. Both are replaced by `mov byte [0x727FF0],1`, a short jump and NOPs. `0x727FF0` and `0x727FF4` are unused padding at the end of `.data`.
+- **Shim** (`menu_overlay`): if the bytes at `0x472CBE` are the patch, the flag is read every Present and the menu held 700 ms after the last one. GDI text in a 512x128 texture is drawn into the game's own frame (upright (X, Y) = frame (640 - Y, X)), so it turns with TateMode. Up/Down choose; the choice is written to `0x727FF4` (0 original, 1 dramatic change). Arrow and yellow text mark it.
+- **Dramatic Change Mode does nothing yet:** both choices start the normal game.
+- **Tested:** the patched exe with a keyboard coin shows the menu and Down moves the arrow. Not tested: Start from the menu, player 2, a pad, the free-play branch.
+
+## Pending for the next patcher update
+
+- Done 2026-12-26: the patcher's download includes `s3_shim.ini`, generated from `DEFAULT_INI` by `patcher/embed_dll.py`. Unzipping it overwrites the user's ini, and the page says so.
+
+## Button 5 (2026-12-26)
+
+`Button5` is the character change button for Dramatic Change Mode (keyboard B, pad LB, USB pad 5), sent as JVS push 5 (byte 1 `0x20`). Nothing acts on it yet. An ini written before this has no `Button5` lines, so it is unbound until they are added.
+
+## How the game picks dialogue (static analysis, 2026-12-26, not run)
+
+- **Table** at `0x62AA48`, 16 bytes a row: `{ mask, name "s_xxxx", code, first character id }`, ended by mask -1. Mask = one bit per character: ku=0, ba=1, em=2, fu=3, ry=4, hy=5, km=6, is=7, re=8, mu=9. Solo rows are `s_XXxx`; all 45 pairs have a row.
+- **Selector** `0x48EE60`: starts `edi = 0`; if player 1 is active (`0x48F430`) and its state `[obj+0xF0]` is not 7 or 8, `edi = 1 << ([0x714EC0] / 2)`; then ORs `1 << ([0x714EC4] / 2)` for player 2 (`0x48F460`, shift at `0x48EEEF`). Looks `edi` up in the table and copies name and code. Called from `0x48EF90`, which adds the scene number.
+- **For Dramatic Change Mode:** OR the partner's bit into `edi` (only when choice `0x727FF4` is 1) and the game loads the pair dialogue by itself. Order of the two characters does not matter. Not tried.
+- **Other addresses:** `[0x714EC0]` / `[0x714EC4]` = player 1 / 2 selection (character * 2 + variant); player objects `0x6DC608` / `0x6DC60C`; player manager `0x714DF8`, with a 0x88-byte record per player at `+0x118`.
+
+## Dramatic Change Mode: partner pick, dialogue, swap (2026-12-26)
+
+All in `shim.c` (`dc_tick`), only when the patched exe is running and the choice at `0x727FF4` is 1.
+
+- **Select screen detection:** a detour on create-player `0x49BF50`. Return address `0x421EDD` is the character select preview (gives player 1's cursor character); any other game caller means select is over.
+- **Second pick (run 2026-12-26):** the game's own two-player select is the 360 layout. `dc_filter` holds back player 1's form confirm, adds a coin, presses 2P start, delivers the confirm, then maps player 1's pad to player 2. When select ends, `dc_tick` removes player 2 with `0x48F500(0x714DF8, 1)`. The partner is player 2's cursor character. The earlier hidden-confirm / cursor walk-back version is gone.
+- **Unchecked:** whether the partner's chosen form is used after a swap (probably player 1's is); the credit count after the added coin; backing out during the second pick; the select timer running out.
+- **Swap, 360 look (run 2026-12-26):**
+  - Fly-in cut: keyframe end 120 -> 30, time set to 24 (ship is made visible at t=25; durations that skip 25 leave it invisible). The old position is written back 12 frames later.
+  - Shield: `0x4BEF80(ship, 0, 108)` at that point, about 2 s in all (the user's choice).
+  - White silhouette: the model is posed on the CPU and drawn with an identity world matrix, so ship draws are matched by vertex position (`fx_near_vb`) and drawn with a white texture factor for 36 frames.
+  - Sparkles: drawn in `fx_sparkles`, rising along the game's "up".
+- **Second cursor:** reads a pink 1P; the 2P region of `csel02new` is repainted during the second pick only, then restored.
+- **Swap extras (run 2026-12-26):**
+  - 5 s cooldown on button 5.
+  - **Bullets to coins (run 2026-12-26, 24 shots):** for each live shot of `EShotMan` (`0x6FC058`, list at +0x84, position at shot+0x14) a coin is dropped with `0x4B01F0(0x702EF0, vec4 pos, 0, 3)`, the drop enemies use; then `0x48A990(0x6FC058, 1)` removes the shots. Coins were collected and the score rose.
+  - **Auto-collect (run 2026-12-26):** for 90 frames after a swap, each coin in list `0x704AD8` whose pop-out has ended (float at +0x60 >= 0) is put in state 2 (+0x48) aimed at the ship (+0x68, index +0x6C). Coins grabbed during the pop-out never become collectable and pile up on the ship.
+  - **No warp (run 2026-12-26):** the arrival update `0x4B86D0` (state 2; vtable slots 0x62D06C... 0x62DBF4) rewrites the position each frame before drawing, so the shim wraps those slots and writes the old position after it. Writing at Present is too late. Life (ship +0xF4) is carried to the new ship (it used to reset to 3). Swapping is only allowed in ship state (+0xF0) 3, normal play. Jumping straight to state 8 instead of letting the entry finish brings up CONTINUE. Bombs (ship +0xF8) are carried over too.
+  - **Bomb on hit:** the game itself adds a bomb (cap 5) at `0x4B8685` when a hit costs a life. The user chose to keep this.
+- **Dialogue:** a code cave at `0x48EEFA` ORs the partner's bit into the lookup when only one player is in. Seen: Reika + Batu play their pair conversation.
+- **Swap:** button 5 in play calls `0x49BF50` with the other character, keeping the colour, then vtable `+0x34` `(1,0)` and `(2,0)`.
+- **Crash after a swap (fixed in code, not yet run):** homing objects cache the ship pointer at `[obj+0x68]` (stored at `0x4AFA30`); the swap frees that ship and the vcall at `0x4AFC09` jumped to 0. `hook_homing` makes `0x4AF849` and `0x4AFBF4` use `[0x6DC608 + [obj+0x6C]*4]` instead. A search found no other direct store of a player pointer, but pointers passed on indirectly would not show in it.
+- **Open:** ship vanishes briefly on a swap; position and power carry-over unchecked; no cooldown; bosses, later stages' dialogue, continue, player 2 joining and an Original Arcade run untested.
+- The patcher page carries this DLL.
+
 ## Rules
+
+- **ORIGINAL ARCADE stays unmodded** (the user's rule): every Dramatic Change Mode game change must be gated on the choice byte at `0x727FF4` being 1, so choice 0 runs the original game code.
 
 - **No game data in the repo.** Never commit game files (`roms/` is git-ignored) or anything derived from `game.exe`.
 - **Paths:** repo files are referred to as `[repo]\...`; do not hardcode `D:\GitHub\...` in code or notes.

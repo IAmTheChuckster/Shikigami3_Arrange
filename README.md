@@ -11,8 +11,25 @@ I did all the testing and planning.
 
 This is the PC shim only. There is no Arrange Mode yet.
 
-## Arrange Mode
-Arrange mode will be added later, right now this is just the bare bones
+## Dramatic Change Mode
+
+Modelled on the Xbox 360 version: one player takes two characters and swaps between them during play. It needs the patched `game.exe` from the web patcher. Original Arcade is left as it was.
+
+**Picking the pair**
+
+- Choose your first character and form, then your partner and form. The second pick opens a partner panel beside the first, with a pink **1P** cursor.
+- The pair gets its own dialogue.
+
+**Swapping (button 5)**
+
+- Your partner takes over right where you are, shown as a white silhouette with rising sparkles.
+- A shield protects you for about 2 seconds.
+- Every enemy bullet turns into a coin, and all coins fly to you and are collected.
+- There is a 5 second cooldown before you can swap again.
+
+## Patching the game (web patcher)
+
+Patch your own copy with the **[Web Patcher](https://iamthechuckster.github.io/Castle_Shikigami3_AC/)** . Everything runs in your browser; nothing is uploaded, and the page holds no game data.
 
 ## Using the shim
 
@@ -26,16 +43,17 @@ The shim is a `d3d8.dll` and not a `dinput8.dll`, because this game does not imp
 
 `d3d8.dll` emulates the game's arcade I/O board and tweaks how the game is shown. Most of it can be changed in `s3_shim.ini`:
 
-- **Controls:** this is a four button game. Coins, start and buttons 1 to 4 work. XInput pads (player 1 and 2), generic USB pads and the keyboard are supported. Buttons are remapped in the ini.
-  - Keyboard: arrows, Z X C V = buttons 1 to 4, 1 start, 5 coin, F1 service, F2 test.
-  - Pad (default): X = button 1, RB = button 2, Y = button 3, A = button 4, Start, LT = coin, RS = service, LS = test, d-pad or left stick to move.
+- **Controls:** the game has four buttons; a fifth is for character change in Dramatic Change Mode. XInput pads (player 1 and 2), generic USB pads and the keyboard are supported. Buttons are remapped in the ini.
+  - Keyboard: arrows, Z X C V B = buttons 1 to 5, 1 start, 5 coin, F1 service, F2 test.
+  - Pad (default): X = button 1, RB = button 2, Y = button 3, A = button 4, LB = button 5, Start, LT = coin, RS = service, LS = test, d-pad or left stick to move.
   - Generic USB pads are off by default (`[Joystick] Enabled=0`); turn them on if your pad is not an Xbox pad.
 - **Saves:** the game's `d:\SHI3.dat`, `d:\s3stg.dat` and `d:\s3rnk.dat` files are kept in a `save` folder next to `game.exe`.
 - **Display:** windowed mode (`Windowed`, `WindowScale`), a choice of monitor (`Monitor`), and a fix so Windows 10 and 11 no longer hide the 16-bit mode the game may ask for.
 - **Fullscreen:** with `Windowed=0` and `KeepAspect=1` the game fills the monitor as a borderless window and keeps its aspect ratio, with black bars. `KeepAspect=0` is the original exclusive fullscreen, which stretches the picture.
-- **Exclusive fullscreen:** with `Windowed=0`, `Exclusive=1` uses the game's own exclusive fullscreen (the display switches to 640x480); `KeepAspect` and `Rotation` are ignored.
+- **Exclusive fullscreen:** with `Windowed=0`, `Exclusive=1` uses the game's own exclusive fullscreen (the display switches to 640x480); `KeepAspect` is ignored. `TateMode=0` overrides it, because exclusive fullscreen cannot turn the picture.
 - **Frame limit:** `FrameRate=60` holds the game at arcade speed on high refresh rate monitors.
-- **Rotation:** `Rotation=90` stands a sideways picture upright on a normal landscape screen; `270` and `180` are the other turns.
+- **Smoothing:** `Smoothing=0` (default) keeps hard pixels; `1` filters the enlarged picture. It applies with `TateMode=0`, or with `Windowed=0` and `KeepAspect=1`.
+- **Tate mode:** `TateMode=1` (default) leaves the picture on its side, for a monitor that is physically turned. `TateMode=0` turns it 90 degrees so it stands upright on a normal landscape screen.
 - **Scanlines:** `Scanlines=1`, with `ScanlineStrength`, `ScanlineSpacing`, `ScanlineThickness` and `ScanlineDirection`.
 - **Input lag:** `BackBuffers` and `SyncFrames` (both on by default) limit how far the video path can queue frames; set `SyncFrames=0` if it stutters.
 - **Log file:** `[Debug] Log=0` (the default) creates no `s3_shim.log`; set it to 1 to write one. `LogJVS=1` also logs every JVS packet.
